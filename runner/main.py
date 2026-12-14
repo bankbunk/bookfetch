@@ -368,7 +368,7 @@ def main() -> int:
             })
 
         elif mode == "download":
-            # Supports single target or ordered candidate list
+            # Supports single target, ordered candidate list, and cross-mirror fallback search
             candidates = job.get("candidates") or []
             if not candidates and job.get("dl_path"):
                 candidates = [{
@@ -378,6 +378,7 @@ def main() -> int:
                     "extension": job.get("extension", ""),
                 }]
             dl_errors: list[dict[str, Any]] = []
+            rate_limited = False
             for cand in candidates[:4]:
                 dom = str(cand.get("domain") or mirrors[0]).strip()
                 dl_path = str(cand.get("dl_path") or "").strip()
@@ -385,19 +386,67 @@ def main() -> int:
                 ext = str(cand.get("extension") or "").lower()
                 if not dl_path:
                     continue
-                try:
-                    data, dl_info = _download_from_session(None, dom, dl_path, href=href, expected_ext=ext)
-                    if data is not None:
-                        artifact_bytes = data
-                        out_meta.update({"status": "ok", "domain": dom, "chosen": cand, "download_info": dl_info})
-                        break
-                    dl_errors.append({"domain": dom, **dl_info})
-                    if dl_info.get("status") == "rate_limited":
-                        out_meta["status"] = "rate_limited"
-                        break
-                except Exception as exc:
-                    dl_errors.append({"domain": dom, "status": "exception", "error": type(exc).__name__})
-            if artifact_bytes is None and out_meta["status"] != "rate_limited":
+                for _attempt in range(2):
+                    try:
+                        data, dl_info = _download_from_session(None, dom, dl_path, href=href, expected_ext=ext)
+                        if data is not None:
+                            artifact_bytes = data
+                            out_meta.update({"status": "ok", "domain": dom, "chosen": cand, "download_info": dl_info})
+                            break
+                        dl_errors.append({"domain": dom, **dl_info})
+                        if dl_info.get("status") == "rate_limited":
+                            rate_limited = True
+                            break
+                    except Exception as exc:
+                        dl_errors.append({"domain": dom, "status": "exception", "error": type(exc).__name__})
+                if artifact_bytes is not None or rate_limited:
+                    break
+
+            # Cross-mirror fallback if direct candidate mirror failed on this runner IP
+            if artifact_bytes is None and not rate_limited and job.get("fallback_query"):
+                fb_job = {
+                    "query": job["fallback_query"],
+                    "languages": job.get("languages") or [],
+                    "extensions": job.get("extensions") or [],
+                    "year_from": job.get("year_from") or "",
+                    "year_to": job.get("year_to") or "",
+                }
+                tried_doms = {str(c.get("domain") or "").strip().lower() for c in candidates}
+                fb_mirrors = [m for m in mirrors if m.lower() not in tried_doms] or mirrors
+                cards, used_dom, sess, errs = _search_across_mirrors(fb_mirrors, fb_job)
+                if used_dom and cards:
+                    pref_exts = [e.lower() for e in (job.get("extensions") or []) if e]
+                    ordered = sorted(
+                        cards,
+                        key=lambda c: (
+                            0 if (not pref_exts or c.get("extension") in pref_exts) else 1,
+                            0 if c.get("extension") == "pdf" else (1 if c.get("extension") == "epub" else 2),
+                        ),
+                    )
+                    for cand in ordered[:3]:
+                        dl_path = cand.get("download", "")
+                        if not dl_path:
+                            continue
+                        try:
+                            data, dl_info = _download_from_session(
+                                sess, used_dom, dl_path, href=cand.get("href", ""), expected_ext=cand.get("extension", "")
+                            )
+                            if data is not None:
+                                artifact_bytes = data
+                                out_meta.update({"status": "ok", "domain": used_dom, "chosen": cand, "download_info": dl_info})
+                                break
+                            dl_errors.append({"domain": used_dom, **dl_info})
+                            if dl_info.get("status") == "rate_limited":
+                                rate_limited = True
+                                break
+                        except Exception as exc:
+                            dl_errors.append({"domain": used_dom, "status": "exception", "error": type(exc).__name__})
+                elif errs:
+                    dl_errors.append({"fallback_search_errors": errs})
+
+            if rate_limited and artifact_bytes is None:
+                out_meta["status"] = "rate_limited"
+            elif artifact_bytes is None:
                 out_meta["status"] = "download_failed"
             out_meta["errors"] = dl_errors
 
