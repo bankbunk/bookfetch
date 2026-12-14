@@ -43,11 +43,12 @@ def _solve_pow(page_html: str) -> tuple[str, str] | None:
     n1 = int(seed[0], 16)
     t0 = time.perf_counter()
     i = 0
-    while True:
+    while i < 5_000_000:
         digest = hashlib.sha1(f"{seed}{i}".encode("ascii")).digest()
         if digest[n1] == b0 and digest[n1 + 1] == b1:
             return f"{seed}{i}", f"{time.perf_counter() - t0:.3f}"
         i += 1
+    return None
 
 
 def _new_session(profile: str = "chrome131") -> cffi_req.Session:
@@ -66,6 +67,87 @@ def _get_with_pow(sess: cffi_req.Session, url: str, domain: str, headers: dict[s
     return resp
 
 
+_RUNNER_STOPWORDS = frozenset({
+    "the", "a", "an", "of", "in", "on", "at", "to", "for", "and", "or", "by",
+    "with", "from", "into", "as", "is", "are", "was", "were", "be", "about",
+    "le", "la", "les", "de", "du", "des", "et", "der", "die", "das", "und", "von",
+    "در", "از", "به", "با", "بر", "و", "که", "را", "یک", "این", "آن", "های",
+    "فی", "من", "عن", "علی", "الی", "ال",
+})
+
+
+def _norm_basic(s: str) -> str:
+    s = re.sub(r"[^\w\s]", " ", str(s or "").lower(), flags=re.UNICODE)
+    return " ".join(s.split())
+
+
+def _is_echo_spam_card(title: str, author: str, publisher: str = "") -> bool:
+    t_n = _norm_basic(title)
+    a_n = _norm_basic(author)
+    if not t_n or not a_n or t_n != a_n:
+        return False
+    p_n = _norm_basic(publisher)
+    return len(t_n.split()) >= 2 or (bool(p_n) and p_n == t_n and len(t_n) >= 6)
+
+
+def _rank_runner_cards(
+    cards: list[dict[str, Any]],
+    pref_exts: list[str],
+    expected_title: str = "",
+    expected_surnames: list[str] | None = None,
+    expected_isbn: str = "",
+) -> list[dict[str, Any]]:
+    exp_t = _norm_basic(expected_title)
+    req_toks = {t for t in exp_t.split() if len(t) >= 2 and t not in _RUNNER_STOPWORDS}
+    exp_sns = [_norm_basic(sn) for sn in (expected_surnames or []) if len(_norm_basic(sn)) >= 2]
+    exp_isbn = re.sub(r"[-\s]", "", str(expected_isbn or ""))
+    t_low = str(expected_title or "").lower()
+    allow_review = any(w in t_low for w in ("review", "summary", "guide", "companion", "commentary", "نقد", "شرح"))
+
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for c in cards:
+        title = str(c.get("title") or "")
+        author = str(c.get("author") or "")
+        pub = str(c.get("publisher") or "")
+        ext = str(c.get("extension") or "").lower()
+        if not c.get("download") or _is_echo_spam_card(title, author, pub):
+            continue
+
+        ext_rank = 20 - pref_exts.index(ext) * 3 if ext in pref_exts else (12 if ext == "pdf" else (10 if ext == "epub" else 2))
+
+        if not req_toks and not exp_isbn:
+            scored.append((float(ext_rank), c))
+            continue
+
+        c_isbn = re.sub(r"[-\s]", "", str(c.get("isbn") or ""))
+        if exp_isbn and c_isbn and exp_isbn == c_isbn:
+            scored.append((100.0 + ext_rank, c))
+            continue
+
+        c_low = title.lower()
+        if not allow_review:
+            if re.match(r"^(?:book\s+review|review\s+of|summary\s+of|study\s+guide|cliffsnotes|sparknotes)\b", c_low):
+                continue
+            if "book review:" in c_low or "(book review)" in c_low:
+                continue
+
+        cand_toks = {t for t in _norm_basic(title).split() if len(t) >= 2 and t not in _RUNNER_STOPWORDS}
+        if not req_toks or not cand_toks:
+            continue
+        overlap = len(req_toks & cand_toks) / max(1, len(req_toks))
+        if overlap < 0.55:
+            continue
+        if exp_sns:
+            norm_auth = _norm_basic(author + " " + title)
+            if norm_auth and not any(re.search(rf"\b{re.escape(sn)}\b", norm_auth) for sn in exp_sns):
+                continue
+
+        scored.append((overlap * 70.0 + ext_rank, c))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [c for _sc, c in scored]
+
+
 def _parse_cards(page_html: str, domain: str) -> list[dict[str, Any]]:
     cards: list[dict[str, Any]] = []
     for m in re.finditer(r"<z-bookcard\b([^>]*)>([\s\S]*?)</z-bookcard>", page_html):
@@ -77,6 +159,9 @@ def _parse_cards(page_html: str, domain: str) -> list[dict[str, Any]]:
         m_author = re.search(r'slot="author"[^>]*>([\s\S]*?)</div>', inner)
         title = html_mod.unescape(re.sub(r"<[^>]+>", "", m_title.group(1)).strip()) if m_title else ""
         author = html_mod.unescape(re.sub(r"<[^>]+>", "", m_author.group(1)).strip()) if m_author else ""
+        pub = html_mod.unescape(attrs.get("publisher", ""))
+        if _is_echo_spam_card(title, author, pub):
+            continue
         dl_path = attrs.get("download", "").strip()
         href = attrs.get("href", "").strip()
         mask_value(title)
@@ -93,7 +178,7 @@ def _parse_cards(page_html: str, domain: str) -> list[dict[str, Any]]:
             "extension": attrs.get("extension", "").lower(),
             "filesize": attrs.get("filesize", ""),
             "isbn": attrs.get("isbn", ""),
-            "publisher": html_mod.unescape(attrs.get("publisher", "")),
+            "publisher": pub,
             "rating": attrs.get("rating", ""),
             "quality": attrs.get("quality", ""),
             "href": href,
@@ -209,7 +294,8 @@ def _download_from_session(
             s.cookies.set("c_time", tm, domain=domain, path="/")
             r1 = s.get(dl_url, headers=hdrs, allow_redirects=False, timeout=20.0)
 
-    loc = r1.headers.get("location", "")
+    raw_loc = r1.headers.get("location", "")
+    loc = urllib.parse.urljoin(dl_url, raw_loc) if raw_loc else ""
     if loc:
         mask_url(loc)
     if _is_limit_response(r1.status_code, loc, r1.text if not loc else ""):
@@ -337,9 +423,11 @@ def main() -> int:
         return 1
 
     # Mask all potentially sensitive payload fields immediately
-    for k in ("query", "title", "author", "isbn", "dl_path", "href"):
+    for k in ("query", "title", "author", "isbn", "dl_path", "href", "fallback_query", "expected_title", "expected_isbn"):
         if job.get(k):
             mask_value(str(job[k]))
+    for sn in job.get("expected_surnames") or []:
+        mask_value(str(sn))
     for m in job.get("mirrors") or []:
         mask_value(str(m))
     for cand in job.get("candidates") or []:
@@ -416,12 +504,12 @@ def main() -> int:
                 cards, used_dom, sess, errs = _search_across_mirrors(fb_mirrors, fb_job)
                 if used_dom and cards:
                     pref_exts = [e.lower() for e in (job.get("extensions") or []) if e]
-                    ordered = sorted(
+                    ordered = _rank_runner_cards(
                         cards,
-                        key=lambda c: (
-                            0 if (not pref_exts or c.get("extension") in pref_exts) else 1,
-                            0 if c.get("extension") == "pdf" else (1 if c.get("extension") == "epub" else 2),
-                        ),
+                        pref_exts,
+                        expected_title=str(job.get("expected_title") or ""),
+                        expected_surnames=job.get("expected_surnames") or [],
+                        expected_isbn=str(job.get("expected_isbn") or ""),
                     )
                     for cand in ordered[:3]:
                         dl_path = cand.get("download", "")
@@ -460,14 +548,13 @@ def main() -> int:
             elif not cards:
                 out_meta["status"] = "not_found"
             else:
-                # Filter by preferred extensions if provided
                 pref_exts = [e.lower() for e in (job.get("extensions") or []) if e]
-                ordered = sorted(
+                ordered = _rank_runner_cards(
                     cards,
-                    key=lambda c: (
-                        0 if (not pref_exts or c.get("extension") in pref_exts) else 1,
-                        0 if c.get("extension") == "pdf" else (1 if c.get("extension") == "epub" else 2),
-                    ),
+                    pref_exts,
+                    expected_title=str(job.get("expected_title") or job.get("title") or ""),
+                    expected_surnames=job.get("expected_surnames") or [],
+                    expected_isbn=str(job.get("expected_isbn") or job.get("isbn") or ""),
                 )
                 dl_errors = []
                 for cand in ordered[:3]:
@@ -489,7 +576,7 @@ def main() -> int:
                     except Exception as exc:
                         dl_errors.append({"status": "exception", "error": type(exc).__name__})
                 if artifact_bytes is None and out_meta["status"] not in ("rate_limited", "search_failed", "not_found"):
-                    out_meta["status"] = "download_failed"
+                    out_meta["status"] = "not_found" if not ordered else "download_failed"
                 out_meta["errors"] = dl_errors
         else:
             out_meta["status"] = "invalid_mode"
