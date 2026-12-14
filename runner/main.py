@@ -9,6 +9,7 @@ import json
 import re
 import sys
 import time
+import unicodedata
 import urllib.parse
 from typing import Any
 
@@ -77,8 +78,22 @@ _RUNNER_STOPWORDS = frozenset({
 
 
 def _norm_basic(s: str) -> str:
-    s = re.sub(r"[^\w\s]", " ", str(s or "").lower(), flags=re.UNICODE)
+    s = unicodedata.normalize("NFKD", str(s or "")).lower()
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = s.replace("ي", "ی").replace("ك", "ک").replace("ة", "ه").replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+    s = re.sub(r"[^\w\s]", " ", s, flags=re.UNICODE)
     return " ".join(s.split())
+
+
+def _is_valid_search_html(html_text: str) -> bool:
+    if not html_text:
+        return False
+    low = html_text[:12000].lower()
+    if "checking your browser" in low or "attention required! | cloudflare" in low:
+        return False
+    if "<z-bookcard" in html_text or "searchform" in low or "resitembox" in low:
+        return True
+    return len(html_text) > 15000 and ("search" in low or "book" in low)
 
 
 def _is_echo_spam_card(title: str, author: str, publisher: str = "") -> bool:
@@ -113,7 +128,7 @@ def _rank_runner_cards(
         if not c.get("download") or _is_echo_spam_card(title, author, pub):
             continue
 
-        ext_rank = 20 - pref_exts.index(ext) * 3 if ext in pref_exts else (12 if ext == "pdf" else (10 if ext == "epub" else 2))
+        ext_rank = 20 - pref_exts.index(ext) * 8 if ext in pref_exts else (12 if ext == "pdf" else (7 if ext == "epub" else 2))
 
         if not req_toks and not exp_isbn:
             scored.append((float(ext_rank), c))
@@ -252,9 +267,12 @@ def _search_across_mirrors(mirrors: list[str], job: dict[str, Any]) -> tuple[lis
             mask_url(url)
             try:
                 resp = _get_with_pow(sess, url, dom, timeout=18.0)
-                if resp.status_code == 200:
+                if resp.status_code == 200 and _is_valid_search_html(resp.text):
                     cards = _parse_cards(resp.text, dom)
                     return cards, dom, sess, errors
+                if resp.status_code == 200:
+                    errors[f"{dom}:{prof}"] = "invalid_search_html"
+                    continue
                 errors[f"{dom}:{prof}"] = f"HTTP {resp.status_code}"
                 if resp.status_code in (403, 513, 517):
                     continue
